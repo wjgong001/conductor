@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import jinja2
 from jinja2 import Environment, meta, nodes
@@ -67,6 +67,16 @@ _BUILTIN_NAMES = frozenset({"workflow", "context", "item", "_index", "_key", "lo
 # Attribute names that mark a Getattr chain as an "output reference":
 #   agent.output.field, group.outputs.member, group.errors.member
 _OUTPUT_ATTRS = frozenset({"output", "outputs", "errors"})
+
+# Attribute names that look like fields on an output but are actually built-in
+# dict methods. We avoid emitting field-precision warnings for these because
+# templates like ``{% for k, v in a.output.items() %}`` are valid uses of the
+# whole output object — even though ``items`` lexically resembles a field.
+# Note: the Call-vs-Getattr filter handles the common method-call case more
+# precisely; this set is a belt-and-suspenders fallback for code paths that
+# reference these names without calling them (e.g., assigning the method to a
+# variable, which is rare in practice).
+_DICT_METHOD_NAMES = frozenset({"items", "keys", "values", "get"})
 
 # DFS path cap: larger workflows may get partial coverage analysis
 _MAX_ENUMERATED_PATHS = 100
@@ -595,7 +605,46 @@ def _enumerate_paths_to_end(
     return paths
 
 
-def _extract_template_refs(template: str) -> tuple[set[str], set[str]]:
+class TemplateRefs(NamedTuple):
+    """Structured references extracted from a Jinja2 template.
+
+    Provides both flat root-name sets (preserves the original API contract for
+    "unknown agent/workflow input" checks) and per-reference field detail
+    (enables explicit-mode field-precision warnings).
+
+    Attributes:
+        agent_refs: Root names referenced via ``<name>.output``,
+            ``<name>.outputs``, or ``<name>.errors`` (deduped). Used for
+            unknown-agent checks and undeclared-agent warnings.
+        workflow_inputs: Names referenced via ``workflow.input.<name>``.
+        agent_output_fields: Maps each agent name to the set of fields that
+            were referenced via ``<name>.output.<field>``. The sentinel value
+            ``None`` in the set means "bare ``<name>.output`` was referenced"
+            (i.e., the whole-output object) — this distinguishes
+            ``{{ a.output }}`` from ``{{ a.output.foo }}`` for field-precision
+            analysis. Absence from this dict means no ``<name>.output*`` ref
+            was seen (only ``.outputs`` / ``.errors`` perhaps).
+        group_member_fields: Maps each ``(group, member)`` pair to the set of
+            fields referenced via ``<group>.outputs.<member>.<field>``.
+            ``None`` in the set indicates a bare
+            ``<group>.outputs.<member>`` reference (whole member). The
+            sentinel key ``(group, None)`` means the template referenced
+            ``<group>.outputs`` with no member — all members are referenced
+            implicitly.
+        group_error_refs: Group names referenced via ``<group>.errors``. Kept
+            separate from output refs because the engine's runtime semantics
+            for ``.errors`` always copy the whole errors dict and never field-
+            slice, so field-precision checks must not be applied to them.
+    """
+
+    agent_refs: set[str]
+    workflow_inputs: set[str]
+    agent_output_fields: dict[str, set[str | None]]
+    group_member_fields: dict[tuple[str, str | None], set[str | None]]
+    group_error_refs: set[str]
+
+
+def _extract_template_refs(template: str) -> TemplateRefs:
     """Extract agent/group and workflow-input references from a Jinja2 template.
 
     Uses Jinja2's own parser, so:
@@ -604,6 +653,10 @@ def _extract_template_refs(template: str) -> tuple[set[str], set[str]]:
       - ``{% set x = ... %}`` bindings and macro parameters are excluded.
       - String literals are excluded: ``{{ x | replace("foo.output", "y") }}``
         does not produce a reference to ``foo``.
+      - Method calls on outputs are detected: ``{{ a.output.items() }}`` does
+        not emit a field ref to ``items`` (the ``items`` Getattr is the callee
+        of a Call node and is treated as a method invocation, not a field
+        access).
 
     A name is reported as an output reference when it appears as the root of a
     Getattr chain whose first attribute is one of ``output``/``outputs``/``errors``
@@ -615,28 +668,78 @@ def _extract_template_refs(template: str) -> tuple[set[str], set[str]]:
     Built-in namespaces (``workflow``, ``context``, ``item``, ``_index``, ``_key``,
     ``loop``) and any name bound by a Jinja2 scope are filtered out.
 
+    Limitations (documented intentionally):
+      - Bracket access (``a.output["bar"]``) is not detected. Detecting it
+        would require walking ``Getitem`` nodes with constant string keys.
+      - Dynamic field access (``a.output[var]``) is not detected.
+      - Method-call detection is local to each chain — if a method like
+        ``items`` is referenced without being called, it is still treated as
+        a field for the unknown-agent check, but is filtered from field-
+        precision checks via ``_DICT_METHOD_NAMES`` as a safety net.
+
     Args:
         template: A Jinja2 template string (may contain no template tags).
 
     Returns:
-        Tuple of ``(agent_refs, workflow_input_refs)``. Both sets are empty when
-        the template has no recognizable references or contains a syntax error
-        we cannot parse — semantic validation should not fail on malformed
-        templates; render-time will raise the precise error.
+        A :class:`TemplateRefs` instance with flat and structured reference
+        information. All fields are empty when the template has no
+        recognizable references or contains a syntax error we cannot parse —
+        semantic validation should not fail on malformed templates; render-
+        time will raise the precise error.
     """
+    empty = TemplateRefs(
+        agent_refs=set(),
+        workflow_inputs=set(),
+        agent_output_fields={},
+        group_member_fields={},
+        group_error_refs=set(),
+    )
+
     if not template or ("{{" not in template and "{%" not in template):
-        return set(), set()
+        return empty
 
     try:
         ast = _JINJA_ENV.parse(template)
     except jinja2.TemplateSyntaxError:
-        return set(), set()
+        return empty
 
     undeclared = meta.find_undeclared_variables(ast)
+
+    # Pre-pass: identify Getattr nodes that are the callee of a Call so we can
+    # treat ``a.output.items()`` as a method invocation rather than a field
+    # access. Also identify Getattr nodes that are the ``.node`` of another
+    # Getattr — those are inner links in a chain (e.g. ``a.output`` from
+    # within ``a.output.bar``) and would otherwise emit spurious
+    # whole-output references. Using ``id()`` for identity comparison is safe
+    # within a single AST; we never store these IDs beyond this function.
+    callee_ids: set[int] = set()
+    for call in ast.find_all(nodes.Call):
+        if isinstance(call.node, nodes.Getattr):
+            callee_ids.add(id(call.node))
+    inner_link_ids: set[int] = set()
+    for ga in ast.find_all(nodes.Getattr):
+        if isinstance(ga.node, nodes.Getattr):
+            inner_link_ids.add(id(ga.node))
+
+    # workflow.input.<name> chains; collected directly into the result.
+    workflow_inputs: set[str] = set()
+    # group.errors chains; collected directly into the result.
+    group_error_refs: set[str] = set()
+    # Output / outputs chains, accumulated as the structured maps directly.
+    agent_output_fields: dict[str, set[str | None]] = {}
+    group_member_fields: dict[tuple[str, str | None], set[str | None]] = {}
     agent_refs: set[str] = set()
-    input_refs: set[str] = set()
 
     for node in ast.find_all(nodes.Getattr):
+        is_callee = id(node) in callee_ids
+        is_inner_link = id(node) in inner_link_ids
+        # Only top-level Getattrs are the entry point for a chain. Inner-link
+        # Getattrs are walked transitively when we process their enclosing
+        # outer Getattr (or, if the outer is the callee of a Call, when we
+        # process the callee itself).
+        if is_inner_link and not is_callee:
+            continue
+
         # Walk down the Getattr chain to its root Name, collecting attributes.
         attrs: list[str] = []
         cur: nodes.Node = node
@@ -649,13 +752,58 @@ def _extract_template_refs(template: str) -> tuple[set[str], set[str]]:
         if cur.name not in undeclared:
             continue
 
-        root = cur.name
-        if root == "workflow" and len(attrs) >= 2 and attrs[0] == "input":
-            input_refs.add(attrs[1])
-        elif attrs and attrs[0] in _OUTPUT_ATTRS and root not in _BUILTIN_NAMES:
-            agent_refs.add(root)
+        # If this is a method call (e.g. ``a.output.items()``), the trailing
+        # attribute is the method name, not a field. Trim it so the chain
+        # reduces to the receiver — yielding a whole-output ref rather than
+        # a spurious field ref to the method name.
+        if is_callee and attrs:
+            attrs = attrs[:-1]
+            if not attrs:
+                continue
 
-    return agent_refs, input_refs
+        root = cur.name
+
+        # workflow.input.<name>
+        if root == "workflow" and len(attrs) >= 2 and attrs[0] == "input":
+            workflow_inputs.add(attrs[1])
+            continue
+
+        # Other built-in namespaces and bare names are ignored.
+        if root in _BUILTIN_NAMES or not attrs:
+            continue
+
+        kind = attrs[0]
+        if kind not in _OUTPUT_ATTRS:
+            continue
+
+        # Errors are handled separately and never get field-precision treatment.
+        if kind == "errors":
+            group_error_refs.add(root)
+            agent_refs.add(root)
+            continue
+
+        agent_refs.add(root)
+        if kind == "output":
+            # attrs is ["output"] or ["output", "<field>", ...]
+            field: str | None = attrs[1] if len(attrs) >= 2 else None
+            agent_output_fields.setdefault(root, set()).add(field)
+        else:  # kind == "outputs"
+            # attrs is ["outputs"] or ["outputs", "<member>", ...]
+            if len(attrs) == 1:
+                # Bare group.outputs — record under sentinel member=None.
+                group_member_fields.setdefault((root, None), set()).add(None)
+            else:
+                member = attrs[1]
+                field = attrs[2] if len(attrs) >= 3 else None
+                group_member_fields.setdefault((root, member), set()).add(field)
+
+    return TemplateRefs(
+        agent_refs=agent_refs,
+        workflow_inputs=workflow_inputs,
+        agent_output_fields=agent_output_fields,
+        group_member_fields=group_member_fields,
+        group_error_refs=group_error_refs,
+    )
 
 
 def _extract_output_template_refs(output: dict[str, str]) -> set[str]:
@@ -669,8 +817,7 @@ def _extract_output_template_refs(output: dict[str, str]) -> set[str]:
     """
     refs: set[str] = set()
     for template in output.values():
-        agents, _ = _extract_template_refs(template)
-        refs.update(agents)
+        refs.update(_extract_template_refs(template).agent_refs)
     return refs
 
 
@@ -1005,8 +1152,21 @@ def _validate_template_references(
         templates = _collect_template_strings(agent)
 
         # Extract declared input references for explicit-mode advisory checks.
+        # For field-precision (Gap A), track not just which roots are declared
+        # but also which fields. Values are ``set[str | None]``:
+        #   - ``None`` in the set => the root was declared in its entirety
+        #     (e.g. ``a.output`` or ``g.outputs`` or ``g.outputs.m``). Any
+        #     field reference on that root is allowed at runtime.
+        #   - One or more strings => only those specific fields were declared
+        #     (e.g. ``a.output.foo``); referencing a different field will
+        #     fail at runtime.
         declared_agents: set[str] = set()
         declared_workflow_inputs: set[str] = set()
+        declared_agent_output_fields: dict[str, set[str | None]] = {}
+        # Keyed by (group, member). The bare-group form ``g.outputs`` is
+        # stored as (group, None) and marks the whole group's outputs as
+        # declared.
+        declared_group_member_fields: dict[tuple[str, str | None], set[str | None]] = {}
         for ref in agent.input:
             match = INPUT_REF_PATTERN.match(ref.rstrip("?"))
             if not match:
@@ -1014,34 +1174,143 @@ def _validate_template_references(
             ref_agent = match.group("agent")
             if ref_agent:
                 declared_agents.add(ref_agent)
+                field = match.group("field")
+                # field is None for bare ``a.output`` (whole output declared).
+                declared_agent_output_fields.setdefault(ref_agent, set()).add(field)
             ref_parallel = match.group("parallel")
             if ref_parallel:
                 declared_agents.add(ref_parallel)
+                pg_agent = match.group("pg_agent")
+                pg_field = match.group("pg_field")
+                # pg_agent is None for bare ``g.outputs`` / ``g.errors``;
+                # pg_field is None for ``g.outputs.member`` (whole member).
+                declared_group_member_fields.setdefault((ref_parallel, pg_agent), set()).add(
+                    pg_field
+                )
             ref_input = match.group("input")
             if ref_input:
                 declared_workflow_inputs.add(ref_input)
 
         for source, template in templates:
-            agent_refs, input_refs = _extract_template_refs(template)
+            refs = _extract_template_refs(template)
 
-            for ref_name in agent_refs:
+            # Explicit-mode exclusions:
+            # - human_gate prompts render with the full accumulated context
+            #   (engine uses ``WorkflowContext.get_for_template()`` which forces
+            #   ``mode="accumulate"``), so they're never subject to
+            #   explicit-mode warnings.
+            # - script and workflow (sub-workflow) agents are excluded only for
+            #   ``workflow.input`` references because the engine's
+            #   ``_LOCAL_RENDER_AGENT_TYPES`` carve-out populates
+            #   ``workflow.input`` for them regardless of context mode.
+            #   Their ``agent.output`` references still require declaration —
+            #   the engine raises ``KeyError`` via ``_add_explicit_input`` if
+            #   an undeclared agent output is accessed.
+            agent_output_warning_allowed = is_explicit and agent.type != "human_gate"
+
+            for ref_name in refs.agent_refs:
                 if ref_name not in valid_names:
                     errors.append(
                         f"{source} references unknown agent '{ref_name}'. "
                         f"Available: {', '.join(sorted(valid_names))}"
                     )
-                elif (
-                    is_explicit
-                    and agent.type not in ("script", "workflow")
-                    and ref_name not in declared_agents
-                ):
+                elif agent_output_warning_allowed and ref_name not in declared_agents:
                     warnings.append(
                         f"{source} references '{ref_name}.output' but "
                         f"agent '{agent.name}' does not declare '{ref_name}.output' "
                         f"in its input: list (explicit context mode)"
                     )
 
-            for input_name in input_refs:
+            # Field-precision warnings (Gap A): when a specific field is
+            # declared for a root but a different field is referenced in the
+            # template, the engine's ``_add_agent_input`` will not copy the
+            # referenced field into the agent's ctx, producing a runtime
+            # ``TemplateError: 'dict object' has no attribute '<field>'``.
+            # Only fires when:
+            #   - explicit mode is active
+            #   - the agent itself is subject to explicit-mode constraints
+            #   - the root IS declared (otherwise the unknown/undeclared
+            #     warning above already fires; no need to double-warn)
+            #   - the root's declaration set is NOT a whole-output declaration
+            #     (i.e., ``None`` is not in the declared set)
+            #   - the referenced field is not in the declared set
+            #   - the referenced field is not a built-in dict method name
+            #     (belt-and-suspenders for code that aliases a method)
+            if agent_output_warning_allowed:
+                for ref_root, ref_fields in refs.agent_output_fields.items():
+                    if ref_root not in declared_agents:
+                        continue  # Already covered by the undeclared warning
+                    declared_fields = declared_agent_output_fields.get(ref_root)
+                    if declared_fields is None or None in declared_fields:
+                        continue  # Whole-output declaration covers any field
+                    declared_field_names = sorted(f for f in declared_fields if f)
+                    for ref_field in ref_fields:
+                        if ref_field is None:
+                            # Bare ``ref_root.output`` reference but only
+                            # specific fields were declared — this WILL fail
+                            # at runtime because the engine only copies the
+                            # declared fields into ctx.
+                            warnings.append(
+                                f"{source} references the whole '{ref_root}.output' "
+                                f"object but agent '{agent.name}' only declares "
+                                f"specific fields ({', '.join(declared_field_names)}) "
+                                f"in its input: list. Declare '{ref_root}.output' (without "
+                                f"a field) to access the whole output (explicit context mode)"
+                            )
+                            continue
+                        if ref_field in _DICT_METHOD_NAMES:
+                            continue
+                        if ref_field not in declared_fields:
+                            declared_list = ", ".join(
+                                f"{ref_root}.output.{f}" for f in declared_field_names
+                            )
+                            warnings.append(
+                                f"{source} references '{ref_root}.output.{ref_field}' but "
+                                f"agent '{agent.name}' only declares "
+                                f"{declared_list} "
+                                f"in its input: list (explicit context mode)"
+                            )
+
+                # Same logic for parallel-group member field precision.
+                # For-each groups are intentionally skipped because the
+                # engine's ``_add_parallel_group_input`` copies the whole
+                # member dict for dict-keyed for-each groups regardless of
+                # the declared ``.field`` suffix (see context.py:
+                # ``elif is_for_each_dict or len(remaining_parts) == 2``),
+                # so field-precision warnings would be false positives.
+                for (group, member), ref_fields in refs.group_member_fields.items():
+                    if member is None:
+                        continue  # bare ``g.outputs`` — no field precision
+                    if group in for_each_names:
+                        continue  # for-each: engine copies whole member
+                    # Skip if the whole group is declared (declared bare or
+                    # whole-outputs covers all members).
+                    whole_group_decl = declared_group_member_fields.get((group, None))
+                    if whole_group_decl is not None:
+                        continue
+                    declared_fields = declared_group_member_fields.get((group, member))
+                    if declared_fields is None or None in declared_fields:
+                        # Either the member isn't declared at all (will be
+                        # surfaced by the undeclared warning) or the whole
+                        # member is declared (any field is OK).
+                        continue
+                    declared_field_names = sorted(f for f in declared_fields if f)
+                    for ref_field in ref_fields:
+                        if ref_field is None or ref_field in _DICT_METHOD_NAMES:
+                            continue
+                        if ref_field not in declared_fields:
+                            declared_list = ", ".join(
+                                f"{group}.outputs.{member}.{f}" for f in declared_field_names
+                            )
+                            warnings.append(
+                                f"{source} references "
+                                f"'{group}.outputs.{member}.{ref_field}' but "
+                                f"agent '{agent.name}' only declares "
+                                f"{declared_list} "
+                                f"in its input: list (explicit context mode)"
+                            )
+
+            for input_name in refs.workflow_inputs:
                 if workflow_input_names and input_name not in workflow_input_names:
                     # Only error when inputs ARE declared — workflows without
                     # input: blocks may use workflow.input conditionally.
@@ -1051,7 +1320,7 @@ def _validate_template_references(
                     )
                 elif (
                     is_explicit
-                    and agent.type not in ("script", "workflow")
+                    and agent.type not in ("script", "workflow", "human_gate")
                     and input_name not in declared_workflow_inputs
                 ):
                     warnings.append(
@@ -1064,13 +1333,13 @@ def _validate_template_references(
     # Check workflow output templates.
     if config.output:
         for field, template in config.output.items():
-            agent_refs, input_refs = _extract_template_refs(template)
-            for ref_name in agent_refs:
+            refs = _extract_template_refs(template)
+            for ref_name in refs.agent_refs:
                 if ref_name not in all_names:
                     errors.append(
                         f"Workflow output '{field}' references unknown agent '{ref_name}'"
                     )
-            for input_name in input_refs:
+            for input_name in refs.workflow_inputs:
                 if workflow_input_names and input_name not in workflow_input_names:
                     errors.append(
                         f"Workflow output '{field}' references unknown "
