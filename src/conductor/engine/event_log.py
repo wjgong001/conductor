@@ -56,12 +56,23 @@ class EventLogSubscriber:
     """
 
     def __init__(self, workflow_name: str) -> None:
+        import os
+        import re
         import secrets
 
         ts = time.strftime("%Y%m%d-%H%M%S")
-        # Append random suffix to avoid filename collisions
-        # when multiple runs start in the same second
-        self._run_id = secrets.token_hex(4)
+        # When a parent (e.g. ``conductor.cli.bg_runner``) launches us with
+        # ``CONDUCTOR_RUN_ID`` set, honour it so the parent-created bg
+        # stderr/stdout log files and this child's ``.events.jsonl`` file
+        # share a run id in their filenames and cross-correlate. Validate
+        # the env value to a short hex string to keep the filename safe
+        # and reject accidental injection via the env var. Fall back to a
+        # fresh random id otherwise. See issue #116.
+        env_run_id = os.environ.get("CONDUCTOR_RUN_ID", "")
+        if env_run_id and re.fullmatch(r"[0-9a-fA-F]{1,32}", env_run_id):
+            self._run_id = env_run_id.lower()
+        else:
+            self._run_id = secrets.token_hex(4)
         ts = f"{ts}-{self._run_id}"
         self._path = (
             Path(tempfile.gettempdir())

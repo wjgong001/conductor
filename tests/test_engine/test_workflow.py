@@ -2506,3 +2506,109 @@ class TestProviderFactoryReasoningEffortWiring:
             assert provider._default_reasoning_effort == "high"
         finally:
             await provider.close()
+
+
+# ---------------------------------------------------------------------------
+# Exception-handling arms in _execute_loop (issue #116)
+# ---------------------------------------------------------------------------
+
+
+class TestExecuteLoopExceptionArms:
+    """Tests for the SystemExit / BaseException / CancelledError arms.
+
+    Issue #116 added a final ``except BaseException`` arm so silent
+    startup crashes leave a ``workflow_failed`` event in the JSONL log,
+    plus an explicit ``except asyncio.CancelledError: raise`` arm so a
+    user-initiated dashboard stop is not labelled as a spurious failure.
+    """
+
+    @pytest.mark.asyncio
+    async def test_systemexit_emits_workflow_failed_event(
+        self, simple_workflow_config: WorkflowConfig
+    ) -> None:
+        """A ``SystemExit`` from the provider is captured as ``workflow_failed``.
+
+        Without the ``except BaseException`` arm this exception would
+        propagate past the engine's existing ``except Exception`` arm and
+        the JSONL log would silently end after ``agent_started`` — the
+        exact symptom reported in issue #116.
+        """
+        from conductor.events import WorkflowEvent, WorkflowEventEmitter
+
+        def mock_handler(agent, prompt, context):
+            raise SystemExit("simulated startup crash")
+
+        provider = CopilotProvider(mock_handler=mock_handler)
+
+        events: list[WorkflowEvent] = []
+        emitter = WorkflowEventEmitter()
+        emitter.subscribe(events.append)
+
+        engine = WorkflowEngine(simple_workflow_config, provider, event_emitter=emitter)
+
+        with pytest.raises(SystemExit):
+            await engine.run({"question": "anything"})
+
+        failed_events = [e for e in events if e.type == "workflow_failed"]
+        assert len(failed_events) == 1, (
+            f"expected exactly one workflow_failed event; got {[e.type for e in events]}"
+        )
+        fail = failed_events[0]
+        assert fail.data["error_type"] == "SystemExit"
+        assert fail.data.get("is_base_exception") is True
+        assert "simulated startup crash" in fail.data["message"]
+
+    @pytest.mark.asyncio
+    async def test_cancellederror_does_not_emit_spurious_workflow_failed(
+        self, simple_workflow_config: WorkflowConfig
+    ) -> None:
+        """A normal cancellation (``task.cancel()``) must NOT fire ``workflow_failed``.
+
+        ``conductor.cli.run._run_with_stop_signal`` cancels the engine
+        task when the dashboard's Stop button is pressed; the
+        ``CancelledError`` propagates out of ``_execute_loop`` and the
+        wrapper re-frames it as an ``ExecutionError``. If the new
+        ``except BaseException`` arm caught the ``CancelledError`` first
+        it would emit a misleading ``workflow_failed`` with
+        ``error_type=CancelledError``.
+        """
+        import asyncio
+
+        from conductor.events import WorkflowEvent, WorkflowEventEmitter
+
+        cancel_started = asyncio.Event()
+
+        async def mock_handler(agent, prompt, context):  # pragma: no cover - cancelled
+            cancel_started.set()
+            await asyncio.sleep(10.0)
+            return {}
+
+        # CopilotProvider's mock_handler is invoked synchronously, so wrap
+        # an async sleep in a sync handler by yielding via asyncio.run...
+        # Simpler: have the handler block long enough that we can cancel
+        # the engine task from outside.
+        def slow_mock_handler(agent, prompt, context):
+            # Block until cancel arrives. The provider runs us in the
+            # asyncio event loop, so a synchronous sleep here would not
+            # be interruptible; instead, raise asyncio.CancelledError
+            # directly to simulate what happens when an awaited operation
+            # downstream is cancelled.
+            cancel_started.set()
+            raise asyncio.CancelledError()
+
+        provider = CopilotProvider(mock_handler=slow_mock_handler)
+
+        events: list[WorkflowEvent] = []
+        emitter = WorkflowEventEmitter()
+        emitter.subscribe(events.append)
+
+        engine = WorkflowEngine(simple_workflow_config, provider, event_emitter=emitter)
+
+        with pytest.raises(asyncio.CancelledError):
+            await engine.run({"question": "anything"})
+
+        failed_events = [e for e in events if e.type == "workflow_failed"]
+        assert failed_events == [], (
+            "CancelledError must propagate without emitting workflow_failed; "
+            f"got: {[e.data for e in failed_events]}"
+        )

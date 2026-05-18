@@ -528,6 +528,17 @@ class WorkflowEngine:
         # Parent PID is useful in --web-bg to trace back to the forking CLI process
         if self._bg_mode:
             system["parent_pid"] = os.getppid()
+            # Surface the bg child's captured stderr/stdout log paths so a
+            # user looking at the dashboard or replaying the events JSONL
+            # can find the matching console output. Set by
+            # ``conductor.cli.bg_runner`` when launching the child. See
+            # issue #116.
+            bg_stderr_log = os.environ.get("CONDUCTOR_BG_STDERR_LOG")
+            if bg_stderr_log:
+                system["bg_stderr_log"] = bg_stderr_log
+            bg_stdout_log = os.environ.get("CONDUCTOR_BG_STDOUT_LOG")
+            if bg_stdout_log:
+                system["bg_stdout_log"] = bg_stdout_log
 
         return system
 
@@ -2469,6 +2480,39 @@ class WorkflowEngine:
             )
             # Execute on_error hook for unexpected errors
             self._execute_hook("on_error", error=e)
+            self._save_checkpoint_on_failure(e)
+            raise
+        except asyncio.CancelledError:
+            # Normal cancellation path (dashboard stop, parent process exit,
+            # outer ``asyncio.wait_for`` timeout). The caller — typically
+            # ``conductor.cli.run._run_with_stop_signal`` — re-frames the
+            # cancellation as a ConductorError and emits the appropriate
+            # event there. Do NOT emit ``workflow_failed`` here, or the
+            # dashboard would show a spurious "CancelledError" failure
+            # whenever a user clicks Stop. See issue #116 review.
+            raise
+        except BaseException as e:
+            # Catch-all for exception classes that don't derive from
+            # ``Exception`` (e.g. ``SystemExit`` raised by a misbehaving
+            # library, fatal runtime errors). Without this arm the silent
+            # Windows startup crash (#116) leaves no ``workflow_failed``
+            # event in the JSONL log, making the failure invisible.
+            #
+            # NOTE: we deliberately do NOT invoke ``on_error`` lifecycle
+            # hooks here. Their declared signature accepts ``Exception |
+            # None``, so user-defined hooks may assume ``e.args`` /
+            # ``traceback`` semantics that don't hold for ``SystemExit``,
+            # and surfacing a process-exit signal to them would change
+            # their contract.
+            self._emit(
+                "workflow_failed",
+                {
+                    "error_type": type(e).__name__,
+                    "message": str(e),
+                    "agent_name": self._current_agent_name,
+                    "is_base_exception": True,
+                },
+            )
             self._save_checkpoint_on_failure(e)
             raise
 

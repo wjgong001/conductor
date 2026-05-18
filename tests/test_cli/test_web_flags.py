@@ -73,8 +73,17 @@ class TestWebFlagAcceptance:
 
     def test_web_bg_flag_passed(self, workflow_file: Path) -> None:
         """Test --web-bg flag forks a background process (does not call run_workflow_async)."""
+        from pathlib import Path as _Path
+
+        from conductor.cli.bg_runner import BackgroundLaunch
+
         with patch("conductor.cli.bg_runner.launch_background") as mock_launch:
-            mock_launch.return_value = "http://127.0.0.1:9999"
+            mock_launch.return_value = BackgroundLaunch(
+                url="http://127.0.0.1:9999",
+                stderr_log=_Path("/tmp/conductor-test.bg.stderr.log"),
+                stdout_log=_Path("/tmp/conductor-test.bg.stdout.log"),
+                run_id="deadbeef",
+            )
 
             result = runner.invoke(app, ["run", str(workflow_file), "--web-bg"])
 
