@@ -38,10 +38,11 @@ Modules:
 # (``conductor.cli.app:app`` in ``pyproject.toml``), so this single hook
 # covers every launch path.
 #
-# In ``--web-bg`` mode the parent redirects the child's stderr to a log file
-# at Popen time (see ``conductor.cli.bg_runner``), so ``sys.__stderr__``
-# below already points at that file and the crash trace survives. See
-# issue #116 for context.
+# In ``--web-bg`` mode the parent passes a redirected stderr file handle to
+# ``subprocess.Popen`` (see ``conductor.cli.bg_runner``); when Python
+# initialises in the child process, ``sys.__stderr__`` already points at
+# that captured log file, so the crash trace survives the parent's exit.
+# See issue #116 for context.
 import sys as _sys
 
 try:
@@ -49,8 +50,18 @@ try:
 
     if _sys.__stderr__ is not None:
         _faulthandler.enable(file=_sys.__stderr__, all_threads=True)
-except Exception:  # noqa: BLE001 - diagnostics must never break startup
-    pass
+except Exception as _faulthandler_exc:  # noqa: BLE001 - diagnostics must never break startup
+    # The very diagnostic this PR adds is dead if this silently fails;
+    # print a warning so the user knows the crash trace will not survive
+    # a native abort. Use ``sys.stderr`` (not ``sys.__stderr__``) because
+    # the original stderr may itself be the source of the failure.
+    try:  # noqa: SIM105 - cannot use contextlib.suppress here without an import
+        print(
+            f"conductor: WARNING: faulthandler failed to initialize: {_faulthandler_exc}",
+            file=_sys.stderr,
+        )
+    except Exception:  # noqa: BLE001 - really, truly must not break startup
+        pass
 
 from importlib.metadata import version as _pkg_version
 

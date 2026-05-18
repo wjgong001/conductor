@@ -33,6 +33,8 @@ from io import IOBase
 from pathlib import Path
 from typing import Any
 
+_RUN_ID_PATTERN_LOCAL = re.compile(r"[0-9a-f]{8}")
+
 
 @dataclass(frozen=True, slots=True)
 class BackgroundLaunch:
@@ -45,12 +47,38 @@ class BackgroundLaunch:
         stdout_log: Path to the file capturing the child's stdout.
         run_id: 8-hex-character run id that ties this bg launch to its
             ``.events.jsonl`` peer via ``CONDUCTOR_RUN_ID``.
+
+    Invariants (enforced in ``__post_init__``):
+        * ``run_id`` is exactly 8 lowercase hex characters.
+        * ``url`` is a localhost URL (``http://127.0.0.1:<port>``).
+        * ``run_id`` appears in both ``stderr_log.name`` and
+          ``stdout_log.name`` — this is what lets the bg log files and
+          the child's ``.events.jsonl`` correlate by filename. See
+          ``_open_bg_log_files``.
     """
 
     url: str
     stderr_log: Path
     stdout_log: Path
     run_id: str
+
+    def __post_init__(self) -> None:
+        if not _RUN_ID_PATTERN_LOCAL.fullmatch(self.run_id):
+            raise ValueError(
+                f"BackgroundLaunch.run_id must be 8 lowercase hex chars, got: {self.run_id!r}"
+            )
+        if not self.url.startswith("http://127.0.0.1:"):
+            raise ValueError(f"BackgroundLaunch.url must be a localhost URL, got: {self.url!r}")
+        if self.run_id not in self.stderr_log.name:
+            raise ValueError(
+                f"BackgroundLaunch.run_id {self.run_id!r} not embedded in "
+                f"stderr_log filename {self.stderr_log.name!r}"
+            )
+        if self.run_id not in self.stdout_log.name:
+            raise ValueError(
+                f"BackgroundLaunch.run_id {self.run_id!r} not embedded in "
+                f"stdout_log filename {self.stdout_log.name!r}"
+            )
 
 
 def _find_free_port() -> int:
@@ -167,13 +195,28 @@ def _open_bg_log_files(workflow_ref: Path) -> tuple[str, Path, Path, IOBase, IOB
     return run_id, stderr_path, stdout_path, stderr_handle, stdout_handle
 
 
-def _close_quietly(*handles: IOBase | None) -> None:
-    """Close file handles, swallowing any errors (cleanup must not raise)."""
+def _close_quietly(*handles: IOBase) -> None:
+    """Close file handles, logging close errors to stderr but never raising.
+
+    The parent's stdout/stderr file handles for the bg child should be
+    released as soon as ``Popen`` returns (the child has its own duplicated
+    OS handles by then), but ``handle.close()`` can still raise — most
+    notably ``OSError`` from a buffer flush on a disk-full filesystem, or
+    a Windows ``PermissionError`` if antivirus is scanning the file. The
+    captured-log promise (#116) would be quietly broken in those cases,
+    so print a warning to the parent's real stderr instead of suppressing
+    silently. Never raise — callers run this in cleanup paths where
+    propagating would mask an earlier, more relevant exception.
+    """
     for h in handles:
-        if h is None:
-            continue
-        with contextlib.suppress(Exception):
+        try:
             h.close()
+        except Exception as exc:  # noqa: BLE001 - cleanup must not raise
+            name = getattr(h, "name", "<unknown handle>")
+            print(
+                f"conductor: WARNING: failed to close bg log handle {name}: {exc}",
+                file=sys.stderr,
+            )
 
 
 def _finalize_background_launch(
@@ -254,6 +297,75 @@ def _build_bg_env(
     env["CONDUCTOR_BG_STDERR_LOG"] = str(stderr_log)
     env["CONDUCTOR_BG_STDOUT_LOG"] = str(stdout_log)
     return env
+
+
+def _spawn_bg_child(
+    *,
+    cmd: list[str],
+    web_port: int,
+    pid_workflow_ref: Path,
+) -> BackgroundLaunch:
+    """Open the bg log files, spawn the detached child, and finalize the launch.
+
+    Shared tail of both ``launch_background`` and ``launch_background_resume``.
+    Keeping these steps in a single place is what guarantees the two paths
+    cannot drift apart on the detachment flags, the stderr/stdout redirect,
+    or the env-var contract that ``EventLogSubscriber`` and
+    ``WorkflowEngine._build_system_metadata`` depend on. See issue #116.
+
+    Args:
+        cmd: Fully assembled subprocess command (already includes ``--silent``,
+            the subcommand, ``--web``, ``--no-interactive``, etc.).
+        web_port: The TCP port the child should listen on.
+        pid_workflow_ref: Workflow or checkpoint path used both as the source
+            of the log filename stem and as the PID file's recorded reference.
+
+    Returns:
+        ``BackgroundLaunch`` describing the live launch.
+
+    Raises:
+        RuntimeError: If the log files cannot be created, the child fails to
+            start, or the dashboard doesn't become reachable.
+    """
+    try:
+        run_id, stderr_path, stdout_path, stderr_handle, stdout_handle = _open_bg_log_files(
+            pid_workflow_ref
+        )
+    except OSError as exc:
+        raise RuntimeError(f"Failed to create background log files: {exc}") from exc
+
+    kwargs: dict[str, Any] = {
+        "stdout": stdout_handle,
+        "stderr": stderr_handle,
+        "stdin": subprocess.DEVNULL,
+        "env": _build_bg_env(run_id, web_port, stderr_path, stdout_path),
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+
+    try:
+        try:
+            proc = subprocess.Popen(cmd, **kwargs)  # noqa: S603
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to start background process: {exc}. See child stderr log: {stderr_path}"
+            ) from exc
+
+        _finalize_background_launch(proc, web_port, pid_workflow_ref, stderr_path)
+    finally:
+        # The child has its own duplicated OS handles by now (or never got
+        # them, if Popen raised) — either way the parent's Python file
+        # objects can be released without affecting the child.
+        _close_quietly(stderr_handle, stdout_handle)
+
+    return BackgroundLaunch(
+        url=f"http://127.0.0.1:{web_port}",
+        stderr_log=stderr_path,
+        stdout_log=stdout_path,
+        run_id=run_id,
+    )
 
 
 def launch_background(
@@ -339,52 +451,7 @@ def launch_background(
         for instr_path in cli_instructions:
             cmd.extend(["--instructions", instr_path])
 
-    # Open bg log files BEFORE spawning so we can pass live file handles to
-    # Popen and surface the paths in any error message.
-    try:
-        run_id, stderr_path, stdout_path, stderr_handle, stdout_handle = _open_bg_log_files(
-            workflow_path
-        )
-    except OSError as exc:
-        raise RuntimeError(f"Failed to create background log files: {exc}") from exc
-
-    # Launch detached child
-    kwargs: dict[str, Any] = {
-        "stdout": stdout_handle,
-        "stderr": stderr_handle,
-        "stdin": subprocess.DEVNULL,
-    }
-
-    if sys.platform != "win32":
-        kwargs["start_new_session"] = True
-    else:
-        # Windows: CREATE_NEW_PROCESS_GROUP for detachment
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-
-    kwargs["env"] = _build_bg_env(run_id, web_port, stderr_path, stdout_path)
-
-    proc: subprocess.Popen[Any] | None = None
-    try:
-        try:
-            proc = subprocess.Popen(cmd, **kwargs)  # noqa: S603
-        except Exception as exc:
-            raise RuntimeError(
-                f"Failed to start background process: {exc}. See child stderr log: {stderr_path}"
-            ) from exc
-
-        _finalize_background_launch(proc, web_port, workflow_path, stderr_path)
-    finally:
-        # The child has its own duplicated OS handles by now (or never got
-        # them, if Popen raised) — either way the parent's Python file
-        # objects can be released without affecting the child.
-        _close_quietly(stderr_handle, stdout_handle)
-
-    return BackgroundLaunch(
-        url=f"http://127.0.0.1:{web_port}",
-        stderr_log=stderr_path,
-        stdout_log=stdout_path,
-        run_id=run_id,
-    )
+    return _spawn_bg_child(cmd=cmd, web_port=web_port, pid_workflow_ref=workflow_path)
 
 
 def launch_background_resume(
@@ -476,56 +543,12 @@ def launch_background_resume(
         cmd.extend(["--log-file", str(log_file)])
 
     # Use workflow_path if available, otherwise fall back to checkpoint_path
-    # for the PID file name, log file naming, and recorded reference.
-    pid_workflow_ref = workflow_path if workflow_path is not None else checkpoint_path
-    if pid_workflow_ref is None:  # pragma: no cover - guarded above
-        raise ValueError(
-            "launch_background_resume requires either workflow_path or checkpoint_path"
-        )
+    # for the PID file name, log file naming, and recorded reference. The
+    # early guard at the top of this function already rejected the case
+    # where both are None; the ``or`` here picks the first non-None.
+    pid_workflow_ref: Path = workflow_path or checkpoint_path  # type: ignore[assignment]
 
-    # Open bg log files BEFORE spawning so we can pass live file handles to
-    # Popen and surface the paths in any error message.
-    try:
-        run_id, stderr_path, stdout_path, stderr_handle, stdout_handle = _open_bg_log_files(
-            pid_workflow_ref
-        )
-    except OSError as exc:
-        raise RuntimeError(f"Failed to create background log files: {exc}") from exc
-
-    # Launch detached child
-    kwargs: dict[str, Any] = {
-        "stdout": stdout_handle,
-        "stderr": stderr_handle,
-        "stdin": subprocess.DEVNULL,
-    }
-
-    if sys.platform != "win32":
-        kwargs["start_new_session"] = True
-    else:
-        # Windows: CREATE_NEW_PROCESS_GROUP for detachment
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-
-    kwargs["env"] = _build_bg_env(run_id, web_port, stderr_path, stdout_path)
-
-    proc: subprocess.Popen[Any] | None = None
-    try:
-        try:
-            proc = subprocess.Popen(cmd, **kwargs)  # noqa: S603
-        except Exception as exc:
-            raise RuntimeError(
-                f"Failed to start background process: {exc}. See child stderr log: {stderr_path}"
-            ) from exc
-
-        _finalize_background_launch(proc, web_port, pid_workflow_ref, stderr_path)
-    finally:
-        _close_quietly(stderr_handle, stdout_handle)
-
-    return BackgroundLaunch(
-        url=f"http://127.0.0.1:{web_port}",
-        stderr_log=stderr_path,
-        stdout_log=stdout_path,
-        run_id=run_id,
-    )
+    return _spawn_bg_child(cmd=cmd, web_port=web_port, pid_workflow_ref=pid_workflow_ref)
 
 
 def _serialize_value(value: Any) -> str:

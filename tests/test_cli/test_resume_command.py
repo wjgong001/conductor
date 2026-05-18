@@ -294,8 +294,8 @@ class TestResumeCommand:
         with patch("conductor.cli.bg_runner.launch_background_resume") as mock_launch:
             mock_launch.return_value = BackgroundLaunch(
                 url="http://127.0.0.1:9092",
-                stderr_log=tmp_path / "stderr.log",
-                stdout_log=tmp_path / "stdout.log",
+                stderr_log=tmp_path / "stub-abcdef01.bg.stderr.log",
+                stdout_log=tmp_path / "stub-abcdef01.bg.stdout.log",
                 run_id="abcdef01",
             )
             result = runner.invoke(
@@ -335,8 +335,8 @@ class TestResumeCommand:
         with patch("conductor.cli.bg_runner.launch_background_resume") as mock_launch:
             mock_launch.return_value = BackgroundLaunch(
                 url="http://127.0.0.1:9093",
-                stderr_log=tmp_path / "stderr.log",
-                stdout_log=tmp_path / "stdout.log",
+                stderr_log=tmp_path / "stub-abcdef02.bg.stderr.log",
+                stdout_log=tmp_path / "stub-abcdef02.bg.stdout.log",
                 run_id="abcdef02",
             )
             result = runner.invoke(app, ["resume", "--from", str(cp_path), "--web-bg"])

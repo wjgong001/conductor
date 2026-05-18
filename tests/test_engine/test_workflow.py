@@ -8,6 +8,7 @@ Tests cover:
 - Error handling
 """
 
+import asyncio
 import sys
 
 import pytest
@@ -2559,44 +2560,22 @@ class TestExecuteLoopExceptionArms:
         assert "simulated startup crash" in fail.data["message"]
 
     @pytest.mark.asyncio
-    async def test_cancellederror_does_not_emit_spurious_workflow_failed(
+    async def test_regular_exception_does_not_set_is_base_exception_flag(
         self, simple_workflow_config: WorkflowConfig
     ) -> None:
-        """A normal cancellation (``task.cancel()``) must NOT fire ``workflow_failed``.
+        """A regular ``Exception`` must NOT set ``is_base_exception`` on workflow_failed.
 
-        ``conductor.cli.run._run_with_stop_signal`` cancels the engine
-        task when the dashboard's Stop button is pressed; the
-        ``CancelledError`` propagates out of ``_execute_loop`` and the
-        wrapper re-frames it as an ``ExecutionError``. If the new
-        ``except BaseException`` arm caught the ``CancelledError`` first
-        it would emit a misleading ``workflow_failed`` with
-        ``error_type=CancelledError``.
+        This is the contract Phase 2 will rely on to tell genuine
+        ``BaseException`` crashes (e.g., ``SystemExit``) apart from regular
+        workflow errors. Without this baseline test, a buggy refactor could
+        set the flag unconditionally and the issue would go unnoticed.
         """
-        import asyncio
-
         from conductor.events import WorkflowEvent, WorkflowEventEmitter
 
-        cancel_started = asyncio.Event()
+        def mock_handler(agent, prompt, context):
+            raise RuntimeError("regular failure, not a base exception")
 
-        async def mock_handler(agent, prompt, context):  # pragma: no cover - cancelled
-            cancel_started.set()
-            await asyncio.sleep(10.0)
-            return {}
-
-        # CopilotProvider's mock_handler is invoked synchronously, so wrap
-        # an async sleep in a sync handler by yielding via asyncio.run...
-        # Simpler: have the handler block long enough that we can cancel
-        # the engine task from outside.
-        def slow_mock_handler(agent, prompt, context):
-            # Block until cancel arrives. The provider runs us in the
-            # asyncio event loop, so a synchronous sleep here would not
-            # be interruptible; instead, raise asyncio.CancelledError
-            # directly to simulate what happens when an awaited operation
-            # downstream is cancelled.
-            cancel_started.set()
-            raise asyncio.CancelledError()
-
-        provider = CopilotProvider(mock_handler=slow_mock_handler)
+        provider = CopilotProvider(mock_handler=mock_handler)
 
         events: list[WorkflowEvent] = []
         emitter = WorkflowEventEmitter()
@@ -2604,11 +2583,147 @@ class TestExecuteLoopExceptionArms:
 
         engine = WorkflowEngine(simple_workflow_config, provider, event_emitter=emitter)
 
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(Exception):  # noqa: B017 - exception type varies by retry wrapping
             await engine.run({"question": "anything"})
 
         failed_events = [e for e in events if e.type == "workflow_failed"]
+        assert failed_events, "expected a workflow_failed event for a regular Exception"
+        # The provider's retry loop may wrap RuntimeError into ProviderError,
+        # so we don't assert on error_type — only on the flag's absence.
+        for ev in failed_events:
+            assert ev.data.get("is_base_exception") is not True, (
+                f"regular Exception must NOT set is_base_exception=True; got: {ev.data}"
+            )
+
+    @pytest.mark.asyncio
+    async def test_cancellederror_via_external_task_cancel(
+        self, simple_workflow_config: WorkflowConfig
+    ) -> None:
+        """External ``task.cancel()`` propagates as ``CancelledError`` with no failure event.
+
+        This exercises the real dashboard-stop / parent-cancellation flow:
+        the engine task is running, external code calls ``task.cancel()``,
+        ``CancelledError`` is injected at the next ``await`` point inside
+        the engine, and it must hit the new ``except asyncio.CancelledError:
+        raise`` arm WITHOUT firing ``workflow_failed``.
+
+        We patch ``AgentExecutor.execute`` to be an async ``sleep`` so the
+        cancellation has a real ``await`` point to fire at — the
+        ``mock_handler`` path on the provider runs synchronously and would
+        not be cancellable from outside.
+        """
+        from unittest.mock import patch
+
+        from conductor.events import WorkflowEvent, WorkflowEventEmitter
+
+        started = asyncio.Event()
+
+        async def slow_execute(*args, **kwargs):
+            started.set()
+            await asyncio.sleep(60.0)  # cancellable await point
+            raise AssertionError("should never get here — the task is cancelled first")
+
+        def mock_handler(agent, prompt, context):  # pragma: no cover - patched out
+            return {"answer": "unused"}
+
+        provider = CopilotProvider(mock_handler=mock_handler)
+
+        events: list[WorkflowEvent] = []
+        emitter = WorkflowEventEmitter()
+        emitter.subscribe(events.append)
+
+        engine = WorkflowEngine(simple_workflow_config, provider, event_emitter=emitter)
+
+        with patch(
+            "conductor.executor.agent.AgentExecutor.execute",
+            side_effect=slow_execute,
+        ):
+            task = asyncio.create_task(engine.run({"question": "anything"}))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        failed_events = [e for e in events if e.type == "workflow_failed"]
         assert failed_events == [], (
-            "CancelledError must propagate without emitting workflow_failed; "
+            "External task.cancel() must propagate without emitting workflow_failed; "
             f"got: {[e.data for e in failed_events]}"
         )
+
+    @pytest.mark.asyncio
+    async def test_bg_log_paths_in_workflow_started_system_metadata(
+        self,
+        simple_workflow_config: WorkflowConfig,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When ``bg_mode=True``, ``CONDUCTOR_BG_*_LOG`` env vars surface in system metadata.
+
+        This is the contract the web dashboard relies on to display the
+        captured stderr/stdout log paths to the user (issue #116).
+        """
+        from conductor.engine.workflow import RunContext
+        from conductor.events import WorkflowEvent, WorkflowEventEmitter
+
+        monkeypatch.setenv("CONDUCTOR_BG_STDERR_LOG", "/tmp/conductor-test.bg.stderr.log")
+        monkeypatch.setenv("CONDUCTOR_BG_STDOUT_LOG", "/tmp/conductor-test.bg.stdout.log")
+
+        def mock_handler(agent, prompt, context):
+            return {"answer": "ok"}
+
+        provider = CopilotProvider(mock_handler=mock_handler)
+
+        events: list[WorkflowEvent] = []
+        emitter = WorkflowEventEmitter()
+        emitter.subscribe(events.append)
+
+        engine = WorkflowEngine(
+            simple_workflow_config,
+            provider,
+            event_emitter=emitter,
+            run_context=RunContext(bg_mode=True),
+        )
+
+        await engine.run({"question": "anything"})
+
+        started = [e for e in events if e.type == "workflow_started"]
+        assert started, "expected a workflow_started event"
+        system = started[0].data["system"]
+        assert system["bg_mode"] is True
+        assert system["bg_stderr_log"] == "/tmp/conductor-test.bg.stderr.log"
+        assert system["bg_stdout_log"] == "/tmp/conductor-test.bg.stdout.log"
+
+    @pytest.mark.asyncio
+    async def test_bg_log_paths_omitted_when_bg_mode_false(
+        self,
+        simple_workflow_config: WorkflowConfig,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When ``bg_mode=False``, ``CONDUCTOR_BG_*_LOG`` env vars are NOT surfaced.
+
+        Non-bg runs don't write to bg log files, so emitting these fields
+        with stale env values from a previous shell session would be
+        misleading. The metadata block is gated on ``bg_mode``.
+        """
+        from conductor.events import WorkflowEvent, WorkflowEventEmitter
+
+        monkeypatch.setenv("CONDUCTOR_BG_STDERR_LOG", "/tmp/stale.log")
+        monkeypatch.setenv("CONDUCTOR_BG_STDOUT_LOG", "/tmp/stale.log")
+
+        def mock_handler(agent, prompt, context):
+            return {"answer": "ok"}
+
+        provider = CopilotProvider(mock_handler=mock_handler)
+
+        events: list[WorkflowEvent] = []
+        emitter = WorkflowEventEmitter()
+        emitter.subscribe(events.append)
+
+        engine = WorkflowEngine(simple_workflow_config, provider, event_emitter=emitter)
+
+        await engine.run({"question": "anything"})
+
+        started = [e for e in events if e.type == "workflow_started"]
+        assert started
+        system = started[0].data["system"]
+        assert "bg_stderr_log" not in system
+        assert "bg_stdout_log" not in system

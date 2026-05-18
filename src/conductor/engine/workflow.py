@@ -11,6 +11,7 @@ import contextlib
 import copy
 import json
 import logging
+import sys
 import time as _time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2489,7 +2490,13 @@ class WorkflowEngine:
             # cancellation as a ConductorError and emits the appropriate
             # event there. Do NOT emit ``workflow_failed`` here, or the
             # dashboard would show a spurious "CancelledError" failure
-            # whenever a user clicks Stop. See issue #116 review.
+            # whenever a user clicks Stop.
+            #
+            # No checkpoint is saved on cancellation: cancelled workflows
+            # are not resumable from this point — the user explicitly chose
+            # to stop, and the wrapper-issued ConductorError will trigger
+            # checkpoint save through the ``except ConductorError`` arm on
+            # its way out. See issue #116 review.
             raise
         except BaseException as e:
             # Catch-all for exception classes that don't derive from
@@ -2503,17 +2510,41 @@ class WorkflowEngine:
             # None``, so user-defined hooks may assume ``e.args`` /
             # ``traceback`` semantics that don't hold for ``SystemExit``,
             # and surfacing a process-exit signal to them would change
-            # their contract.
-            self._emit(
-                "workflow_failed",
-                {
-                    "error_type": type(e).__name__,
-                    "message": str(e),
-                    "agent_name": self._current_agent_name,
-                    "is_base_exception": True,
-                },
-            )
-            self._save_checkpoint_on_failure(e)
+            # their contract. Users who need hook-like notification for
+            # ``BaseException`` failures should subscribe to the
+            # ``workflow_failed`` event and check ``is_base_exception``.
+            #
+            # The diagnostic side effects below (``_emit``,
+            # ``_save_checkpoint_on_failure``) are wrapped in their own
+            # ``try/except`` blocks: if either of them raised here, the
+            # raised side-effect exception would replace the original
+            # ``BaseException`` on its way out of this handler, masking
+            # the exact crash we're trying to surface. Print a warning to
+            # stderr instead so the diagnostic regression is visible, but
+            # the ``raise`` at the end always re-raises the *original* ``e``.
+            try:
+                self._emit(
+                    "workflow_failed",
+                    {
+                        "error_type": type(e).__name__,
+                        "message": str(e),
+                        "agent_name": self._current_agent_name,
+                        "is_base_exception": True,
+                    },
+                )
+            except Exception as emit_exc:  # noqa: BLE001 - must not mask `e`
+                print(
+                    f"conductor: WARNING: failed to emit workflow_failed for "
+                    f"{type(e).__name__}: {emit_exc}",
+                    file=sys.stderr,
+                )
+            try:
+                self._save_checkpoint_on_failure(e)
+            except Exception as ckpt_exc:  # noqa: BLE001 - must not mask `e`
+                print(
+                    f"conductor: WARNING: checkpoint save raised unexpectedly: {ckpt_exc}",
+                    file=sys.stderr,
+                )
             raise
 
     # Type-appropriate zero values for optional inputs with no declared default.

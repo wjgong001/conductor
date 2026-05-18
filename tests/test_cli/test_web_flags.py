@@ -80,8 +80,8 @@ class TestWebFlagAcceptance:
         with patch("conductor.cli.bg_runner.launch_background") as mock_launch:
             mock_launch.return_value = BackgroundLaunch(
                 url="http://127.0.0.1:9999",
-                stderr_log=_Path("/tmp/conductor-test.bg.stderr.log"),
-                stdout_log=_Path("/tmp/conductor-test.bg.stdout.log"),
+                stderr_log=_Path("/tmp/conductor-test-deadbeef.bg.stderr.log"),
+                stdout_log=_Path("/tmp/conductor-test-deadbeef.bg.stdout.log"),
                 run_id="deadbeef",
             )
 

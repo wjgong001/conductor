@@ -154,6 +154,37 @@ class TestEventLogSubscriber:
         finally:
             sub.close()
 
+    def test_accepts_32_char_hex_run_id(self, tmp_path, monkeypatch):
+        """Upper boundary: a 32-char hex string is the longest accepted run id."""
+        monkeypatch.setenv("TMPDIR", str(tmp_path))
+        monkeypatch.setenv("CONDUCTOR_RUN_ID", "a" * 32)
+
+        sub = EventLogSubscriber("env-runid-32")
+        try:
+            assert sub.run_id == "a" * 32
+            assert "a" * 32 in sub.path.name
+        finally:
+            sub.close()
+
+    def test_rejects_33_char_hex_run_id(self, tmp_path, monkeypatch):
+        """One past the upper boundary: 33-char hex is rejected, falls back to random.
+
+        Guards against an accidental relaxation of the regex to ``{1,}``
+        or removal of the upper bound, which would let arbitrary-length
+        env values into the filename.
+        """
+        import re
+
+        monkeypatch.setenv("TMPDIR", str(tmp_path))
+        monkeypatch.setenv("CONDUCTOR_RUN_ID", "a" * 33)
+
+        sub = EventLogSubscriber("env-runid-33")
+        try:
+            assert sub.run_id != "a" * 33
+            assert re.fullmatch(r"[0-9a-f]{8}", sub.run_id), sub.run_id
+        finally:
+            sub.close()
+
     def test_integrates_with_emitter(self, tmp_path, monkeypatch):
         from conductor.events import WorkflowEventEmitter
 
